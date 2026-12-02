@@ -107,6 +107,26 @@ function parseMboot(m) {
   return { protocol: m[11], kind: m[12], key: m[14] | (m[15] << 8), capacity: le32(m, 16) || 0x100000, jedec: le32(m, 20), version: v };
 }
 
+// the parts of a package besides the app (flash.bin, type 0) and its update loader (ota.bin, type 100): JIANT's bt.bin,
+// LOOM's and Melodee's res.bin … m-bootloader's MIDI MODE writes flash.bin alone (SPEC 11.6), only the firmware's own
+// loader writes these – so after an install through MIDI MODE the page installs once more from the firmware (2.12.2026,
+// JIANT: "BLUETOOTH PART MISSING"). image: the logical image (fm1pkg.js); the header and the entries are ENC'd with 0xFFFF
+export function extraParts(image) {
+  const dec = (off, n) => {
+    const b = image.slice(off, off + n);
+    let k = 0xFFFF;
+    for (let i = 0; i < b.length; i++) { b[i] ^= k & 0xFF; k = k & 0x8000 ? ((k << 1) ^ 0x1021) & 0xFFFF : (k << 1) & 0xFFFF; }
+    return b;
+  };
+  if (image.length < 0x40) return [];
+  const h = dec(0, 64), n = h[8] | (h[9] << 8), out = [];
+  for (let i = 0; i < n && i < 11 && 0x40 + 80 * i + 80 <= image.length; i++) {
+    const e = dec(0x40 + 80 * i, 80), type = e[0] | (e[1] << 8);
+    if (type !== 0 && type !== 100) out.push(String.fromCharCode(...e.subarray(64, 80)).replace(/[\0 ]+$/, ""));
+  }
+  return out;
+}
+
 // one MIDI in/out pair with a SysEx queue
 class Link {
   constructor(input, output) {
