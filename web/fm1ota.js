@@ -86,6 +86,27 @@ function parseIdentity(pkt) {
   return m ? { text: txt, model: m[1], version: parseInt(m[2], 10) } : null;
 }
 
+// m-bootloader (jvitkauskas/m-bootloader, MIT; docs/SPEC.md 11.6): its MIDI MODE answers the update protocol as the
+// update loaders do ("ota-FM-1_900"), so a .fwsc goes on through it as through Felucca's loader (resume). Besides, it
+// answers 0x12 (who it is: "MBOOT", the chip key, the flash's size) and 0x23 (raw flash, 512 bytes a read: the backup).
+// The frame: 00 59, the command, a 24-bit body length, the body, the complement of the body's byte sum, 8-to-7 packed
+export function frame(cmd, body) {
+  const raw = [0x00, 0x59, cmd, body.length & 0xFF, (body.length >> 8) & 0xFF, (body.length >> 16) & 0xFF, ...body];
+  let s = 0;
+  for (const b of body) s += b;
+  raw.push(~s & 0xFF);
+  return [0xF0, ...pack7(raw), 0xF7];
+}
+const le32 = (a, i) => (a[i] | (a[i + 1] << 8) | (a[i + 2] << 16) | (a[i + 3] << 24)) >>> 0;
+// the 0x12 answer: MBOOT, protocol, kind (1 the bootloader, 2 its RAM stage), flags, chip key (u16), capacity (u32),
+// JEDEC ID (u32), the flash's unique ID (8), two zeros, the version as text
+function parseMboot(m) {
+  if (m.length < 36 || m[1] !== 0x59 || m[2] !== 0x12 || String.fromCharCode(...m.slice(6, 11)) !== "MBOOT") return null;
+  let v = "";
+  for (let i = 34; i < m.length - 1 && m[i]; i++) v += String.fromCharCode(m[i]);
+  return { protocol: m[11], kind: m[12], key: m[14] | (m[15] << 8), capacity: le32(m, 16) || 0x100000, jedec: le32(m, 20), version: v };
+}
+
 // one MIDI in/out pair with a SysEx queue
 class Link {
   constructor(input, output) {
@@ -263,6 +284,87 @@ export class Updater {
     if (back.id.text !== product) throw fail("mismatch", `installed, but the device reports ${back.id.text}`, back.id.text);
     step("done", back.id.text);
     return back.id.text;
+  }
+
+  // m-bootloader behind a device in update mode: its 0x12 answer (parseMboot), or null for any other loader (Felucca's,
+  // M-VAVE's: they don't answer it). Asked only of a device that answered as an update loader (find(IS_OTA))
+  async mboot(link) {
+    link.drain();
+    for (let t = 0; t < 3; t++) {
+      if (!link.send(frame(0x12, []))) return null;
+      const end = Date.now() + 700;
+      while (Date.now() < end) {
+        const p = await link.read(end - Date.now());
+        if (!p) break;
+        const m = unpack7(p.slice(1, -1));
+        if (m[1] !== 0x59) continue;
+        if (m[2] === 0x12) return parseMboot(m);
+        if (m[2] === 0x00) return null;               // (refused: not m-bootloader)
+      }
+    }
+    return null;
+  }
+
+  // the whole flash as stored (boot area and key area too), 512 bytes a read, through m-bootloader's 0x23: nothing is
+  // written. The file is the visitor's (their downloads), M-Flasher writes it back
+  async backup(link, capacity, onProgress) {
+    const img = new Uint8Array(capacity);
+    for (let a = 0, tries = 0; a < capacity;) {
+      link.drain();
+      if (!link.send(frame(0x23, [0, a & 0xFF, (a >> 8) & 0xFF, (a >> 16) & 0xFF, a >>> 24, 0x00, 0x02, 0]))) throw fail("lost", "the FM-1 was disconnected during the backup: nothing was written");
+      let got = null;
+      const end = Date.now() + 2000;
+      while (!got && Date.now() < end) {
+        const p = await link.read(end - Date.now());
+        if (!p) break;
+        const m = unpack7(p.slice(1, -1));
+        if (m[1] === 0x59 && m[2] === 0x23 && le32(m, 7) === a && m.length >= 14 + 512) got = m.slice(14, 14 + 512);
+      }
+      if (!got) {
+        if (link.lost) throw fail("lost", "the FM-1 was disconnected during the backup: nothing was written");
+        if (++tries > 3) throw fail("backup", `the backup stopped at 0x${a.toString(16)}: nothing was written`);
+        continue;
+      }
+      img.set(got, a); a += 512; tries = 0;
+      if (onProgress && (a & 0x3FFF) === 0) onProgress(a, capacity);
+    }
+    return img;
+  }
+
+  // an .area (fm1area.js) through m-bootloader's MIDI MODE: the package is built for the chip key it tells, checked as
+  // m-bootloader checks it, then read by it (once to check, nothing erased yet, then again to write). opts.backup:
+  // called with the whole flash first. Resolves with the identity the FM-1 has once back ("" when none answers)
+  async installArea(area, buildPackage, checkPackage, onStep, opts = {}) {
+    const step = onStep || (() => {});
+    const ota = await this.find(IS_OTA);
+    if (!ota) throw fail("nomboot", "this firmware installs only through m-bootloader's MIDI MODE: hold PLAY while switching the FM-1 on, choose MIDI MODE, then Install again");
+    const mb = await this.mboot(ota.link);
+    if (!mb || mb.kind !== 1) {
+      await ota.link.close();
+      throw fail("nomboot", `the FM-1 is in update mode (${ota.id.text}), but not in m-bootloader's MIDI MODE: this firmware needs m-bootloader. Nothing was written`, ota.id.text);
+    }
+    if (hw(ota.id.model.replace(/^ota-/i, "")) !== "FM-1") {
+      await ota.link.close();
+      throw fail("model", `the device in update mode is ${ota.id.text}, the package is for the FM-1: nothing was written`, ota.id.text);
+    }
+    step("mboot", mb);
+    if (opts.backup) {
+      step("backup", 0);
+      const img = await this.backup(ota.link, mb.capacity, (a, n) => step("backup", a / n));
+      await opts.backup(img, mb);
+    }
+    const p = buildPackage(area, mb.key);
+    const bad = checkPackage(p, mb.key);
+    if (bad) { await ota.link.close(); throw fail("badpkg", `the package does not check out (${bad}): nothing was written`); }
+    step("start", ota.id.text);
+    const s = await this.write(ota, p.pkg, (k, n) => step(k, n, p.size));
+    if (!s.finished) throw fail(s.lost ? "lost" : "stopped", `m-bootloader ${s.lost ? "was disconnected" : "stopped"} after ${s.served} requests. It keeps its MIDI MODE: press Install again.`);
+    step("reboot");
+    await sleep(3000);
+    const back = await this.waitFor((id) => !IS_OTA(id), 30000);
+    if (back) await back.link.close();
+    step("done", back ? back.id.text : "");
+    return back ? back.id.text : "";
   }
 
   // step 2 with the loader found by find()/waitFor()
