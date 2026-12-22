@@ -170,7 +170,8 @@ class Link {
 }
 
 // one query, its identity answer within ms -> the identity, null (no answer), false (the port is gone)
-async function ask(link, query, ms) {
+// (hsAsk, not ask: this file is inlined into the hub page, whose own ask() is the install dialog – the same name overwrote it, "Install undefined", 22.12.2026)
+async function hsAsk(link, query, ms) {
   if (!link.send(query)) return false;
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -185,13 +186,13 @@ async function ask(link, query, ms) {
 async function handshake(link, tries = 3) {
   link.drain();
   for (let t = 0; t < tries; t++) {
-    const id = await ask(link, HS_QUERY, 1000);
+    const id = await hsAsk(link, HS_QUERY, 1000);
     if (id === false) return null;
     if (id === null) continue;
     // three digits: perhaps the short answer of a firmware on fm1-base – its whole identity, if it tells it (the same
     // model, beginning with the short one); not asked of an update loader or of M-VAVE's own firmware (FM-1_0dd)
     if (/^ota-/i.test(id.model) || !/^[^_]+_\d{3}$/.test(id.text) || /_0\d\d$/.test(id.text)) return id;
-    const full = await ask(link, HS_FULL, 600);
+    const full = await hsAsk(link, HS_FULL, 600);
     return full && full.model === id.model && full.text.startsWith(id.text) ? { ...full, short: id.text } : id;   // (short: what it answered first)
   }
   return null;
