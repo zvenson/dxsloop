@@ -7,6 +7,11 @@
 // the device sends cmd 0x30 read requests on the logical image and we answer.
 
 const HS_QUERY = [0xF0, 0x00, 0x32, 0x45, 0x00, 0x00, 0x00, 0x40, 0x7F, 0xF7];
+// (22.12.2026, fabianv78: GOA1 showed as "FM-1_604", its identity is FM-1_6041) firmwares on fm1-base / felucca-bsp's
+// chip/ota.c answer HS_QUERY with three digits only (M-UPGRADE 3.11 refuses more) and this query, body 01, with their
+// whole identity – fm1-base's web/fm1ota.js handshake() asks the same way (HS_FULL). M-VAVE's firmware, the update
+// loaders and older builds don't answer it
+const HS_FULL = [0xF0, 0x00, 0x32, 0x45, 0x08, 0x00, 0x00, 0x40, 0x00, 0x7E, 0x01, 0xF7];
 const UPGRADE = [0xF0, 0x22, 0x24, 0x35, 0x7F, 0xF7];
 const MAXDATA = 512;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -164,17 +169,30 @@ class Link {
   }
 }
 
+// one query, its identity answer within ms -> the identity, null (no answer), false (the port is gone)
+async function ask(link, query, ms) {
+  if (!link.send(query)) return false;
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const p = await link.read(end - Date.now());
+    if (!p) break;
+    const id = parseIdentity(p);
+    if (id) return id;
+  }
+  return null;
+}
+
 async function handshake(link, tries = 3) {
   link.drain();
   for (let t = 0; t < tries; t++) {
-    if (!link.send(HS_QUERY)) return null;
-    const end = Date.now() + 1000;
-    while (Date.now() < end) {
-      const p = await link.read(end - Date.now());
-      if (!p) break;
-      const id = parseIdentity(p);
-      if (id) return id;
-    }
+    const id = await ask(link, HS_QUERY, 1000);
+    if (id === false) return null;
+    if (id === null) continue;
+    // three digits: perhaps the short answer of a firmware on fm1-base – its whole identity, if it tells it (the same
+    // model, beginning with the short one); not asked of an update loader or of M-VAVE's own firmware (FM-1_0dd)
+    if (/^ota-/i.test(id.model) || !/^[^_]+_\d{3}$/.test(id.text) || /_0\d\d$/.test(id.text)) return id;
+    const full = await ask(link, HS_FULL, 600);
+    return full && full.model === id.model && full.text.startsWith(id.text) ? { ...full, short: id.text } : id;   // (short: what it answered first)
   }
   return null;
 }
@@ -218,7 +236,8 @@ export class Updater {
   // fm1_install b8e43f7); FRASIL 3.3's first start can take a few seconds (Styves). Another answer is asked again for up
   // to 20 s; the short one that begins the package's is the same firmware
   async backAs(product, ms) {
-    const same = (t) => t === product || (/^[^_]+_\d{3}$/.test(t) && product.startsWith(t));
+    // (22.12.2026, HS_FULL) and a whole identity that begins with a package's three digits (a card listed by its short one)
+    const same = (t) => t === product || (/^[^_]+_\d{3}$/.test(t) && product.startsWith(t)) || (/^[^_]+_\d{3}$/.test(product) && t.startsWith(product));
     let back = await this.waitFor((id) => !IS_OTA(id), ms);
     const end = Date.now() + 20000;
     while (back && back.id.text !== product && Date.now() < end) {
